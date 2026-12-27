@@ -1,0 +1,253 @@
+--- a/dlls/ws2_32/unixlib.c
++++ b/dlls/ws2_32/unixlib.c
+@@ -1383,3 +1383,250 @@
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == ws_unix_funcs_count );
+ 
+ #endif  /* _WIN64 */
++
++/* =========================================================================
++ * HoYo Wine: Deferred --in-process-gpu injection for ZFGameBrowser.exe
++ *
++ * Root cause:
++ *  1) wWinMain validates argc == 2/3 (--zfBrowserAPIProxy <channel>), treating
++ *     argv[2] as Astrolabe JSON for CefParseJSON.
++ *  2) zfb_init sets settings.command_line_args_disabled = 1 (offset 0x68 in
++ *     cef_settings_t), discarding all command-line switches in CefInitialize.
++ *  3) DXMT / D3DMetal / winemac.drv cannot render cross-process swapchains
++ *     onto another process's HWND.
++ *
++ * Fix (zero game file changes, zero DYLD_INSERT_LIBRARIES, game main process
++ * untouched): when WINE_CEF_IN_PROCESS_GPU=1 on ZFGameBrowser.exe's proxy
++ * process, intercept kernel32.dll's GetCommandLineW IAT slot (returning clean
++ * "<argv0>" --in-process-gpu only when called from zf_cef.dll / libcef.dll)
++ * and ZFGameBrowser.exe's cef_initialize IAT slot (clearing offset 0x68).
++ * ========================================================================= */
++#include <stdio.h>
++#include <stdint.h>
++
++typedef WCHAR * (__attribute__((ms_abi)) *hoyo_GetCommandLineW_t)(void);
++typedef int (__attribute__((ms_abi)) *hoyo_cef_initialize_t)(
++    const void *args, void *settings, void *application, void *windows_sandbox_info);
++
++static hoyo_GetCommandLineW_t g_hoyo_orig_GetCommandLineW = NULL;
++static hoyo_cef_initialize_t g_hoyo_orig_cef_initialize = NULL;
++static uintptr_t g_hoyo_cef_base = 0;
++static uintptr_t g_hoyo_cef_end = 0;
++static WCHAR g_hoyo_patched_cmd_w[4096];
++
++static inline char hoyo_ascii_lower(WCHAR c)
++{
++    if (c >= 'A' && c <= 'Z') return (char)(c + ('a' - 'A'));
++    if (c < 128) return (char)c;
++    return 0;
++}
++
++static int hoyo_wcs_contains_ci(const WCHAR *hay, size_t hay_len, const char *needle)
++{
++    size_t nlen = strlen(needle);
++    size_t i, j;
++    if (!hay || !needle || nlen == 0 || hay_len < nlen) return 0;
++    for (i = 0; i + nlen <= hay_len; i++)
++    {
++        for (j = 0; j < nlen; j++)
++        {
++            char c1 = hoyo_ascii_lower(hay[i + j]);
++            char c2 = needle[j];
++            if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + ('a' - 'A'));
++            if (c1 != c2) break;
++        }
++        if (j == nlen) return 1;
++    }
++    return 0;
++}
++
++static int hoyo_wcs_equals_ci(const WCHAR *s, size_t slen, const char *target)
++{
++    size_t tlen = strlen(target);
++    size_t i;
++    if (!s || slen != tlen) return 0;
++    for (i = 0; i < slen; i++)
++    {
++        char c1 = hoyo_ascii_lower(s[i]);
++        char c2 = target[i];
++        if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + ('a' - 'A'));
++        if (c1 != c2) return 0;
++    }
++    return 1;
++}
++
++/* Pure leaf ms_abi function: no libc, no TLS, no stack protector. */
++static WCHAR * __attribute__((ms_abi, noinline, no_stack_protector)) hoyo_GetCommandLineW_hook(void)
++{
++    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
++    if (ret >= g_hoyo_cef_base && ret < g_hoyo_cef_end)
++        return g_hoyo_patched_cmd_w;
++    return g_hoyo_orig_GetCommandLineW();
++}
++
++/* Pure leaf ms_abi wrapper: clears settings.command_line_args_disabled (0x68). */
++static int __attribute__((ms_abi, noinline, no_stack_protector)) hoyo_cef_initialize_hook(
++    const void *args, void *settings, void *application, void *windows_sandbox_info)
++{
++    if (settings)
++    {
++        size_t sz = *(const size_t *)settings;
++        if (sz >= 0x100 && sz <= 0x400)
++        {
++            int *disabled = (int *)((uint8_t *)settings + 0x68);
++            if (*disabled == 1)
++                *disabled = 0;
++        }
++    }
++    return g_hoyo_orig_cef_initialize(args, settings, application, windows_sandbox_info);
++}
++
++static void **hoyo_find_iat_slot(void *module_base, const char *func_name)
++{
++    const uint8_t *base = (const uint8_t *)module_base;
++    const IMAGE_DOS_HEADER *dos;
++    const IMAGE_NT_HEADERS64 *nt;
++    const IMAGE_DATA_DIRECTORY *imp_dir;
++    const IMAGE_IMPORT_DESCRIPTOR *desc;
++
++    if (!base) return NULL;
++    dos = (const IMAGE_DOS_HEADER *)base;
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
++    nt = (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
++    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return NULL;
++
++    imp_dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
++    if (!imp_dir->VirtualAddress || !imp_dir->Size) return NULL;
++
++    desc = (const IMAGE_IMPORT_DESCRIPTOR *)(base + imp_dir->VirtualAddress);
++    for (; desc->Name; desc++)
++    {
++        const ULONGLONG *ilt;
++        void **iat;
++        size_t i;
++
++        if (!desc->FirstThunk) continue;
++        ilt = (const ULONGLONG *)(base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
++        iat = (void **)(base + desc->FirstThunk);
++
++        for (i = 0; ilt[i]; i++)
++        {
++            if (IMAGE_SNAP_BY_ORDINAL64(ilt[i])) continue;
++            const IMAGE_IMPORT_BY_NAME *ibn = (const IMAGE_IMPORT_BY_NAME *)(base + (uint32_t)ilt[i]);
++            if (strcmp((const char *)ibn->Name, func_name) == 0)
++                return &iat[i];
++        }
++    }
++    return NULL;
++}
++
++static int hoyo_patch_iat_slot(void **slot, void *hook_fn, void **orig_out)
++{
++    void *prot_addr = (void *)slot;
++    SIZE_T prot_size = sizeof(void *);
++    ULONG old_prot = 0;
++    NTSTATUS status;
++
++    if (!slot || !*slot || !hook_fn) return 0;
++    if (orig_out) *orig_out = *slot;
++    status = NtProtectVirtualMemory((HANDLE)(LONG_PTR)-1, &prot_addr, &prot_size, PAGE_READWRITE, &old_prot);
++    if (status) return 0;
++    *slot = hook_fn;
++    NtProtectVirtualMemory((HANDLE)(LONG_PTR)-1, &prot_addr, &prot_size, old_prot, &old_prot);
++    return 1;
++}
++
++__attribute__((constructor))
++static void hoyo_cef_in_process_gpu_init(void)
++{
++    const char *env = getenv("WINE_CEF_IN_PROCESS_GPU");
++    const char *extra = getenv("WINE_CEF_EXTRA_ARGS");
++    const char *dbg = getenv("WINE_CEF_DEBUG");
++    TEB *teb;
++    PEB *peb;
++    UNICODE_STRING *cmd;
++    size_t cmd_len, argv0_len, extra_len, i;
++    LIST_ENTRY *head, *curr;
++    void *k32_base = NULL;
++    void *exe_base = NULL;
++    void **slot_w = NULL;
++    void **slot_cef_init = NULL;
++    int patched_w = 0, patched_init = 0;
++    int guard = 0;
++
++    if (!env || env[0] != '1') return;
++
++    teb = NtCurrentTeb();
++    if (!teb || !teb->Peb || !teb->Peb->ProcessParameters) return;
++    peb = teb->Peb;
++    cmd = &peb->ProcessParameters->CommandLine;
++    if (!cmd->Buffer || cmd->Length < 2) return;
++
++    cmd_len = cmd->Length / sizeof(WCHAR);
++    while (cmd_len > 0 && cmd->Buffer[cmd_len - 1] == 0) cmd_len--;
++
++    if (!hoyo_wcs_contains_ci(cmd->Buffer, cmd_len, "zfgamebrowser.exe")) return;
++    if (!hoyo_wcs_contains_ci(cmd->Buffer, cmd_len, "--zfBrowserAPIProxy")) return;
++    if (hoyo_wcs_contains_ci(cmd->Buffer, cmd_len, "--type=")) return;
++    if (hoyo_wcs_contains_ci(cmd->Buffer, cmd_len, "--in-process-gpu")) return;
++
++    if (!extra || !extra[0]) extra = "--in-process-gpu";
++    extra_len = strlen(extra);
++
++    argv0_len = 0;
++    if (cmd->Buffer[0] == (WCHAR)'"')
++    {
++        argv0_len = 1;
++        while (argv0_len < cmd_len && cmd->Buffer[argv0_len] != (WCHAR)'"') argv0_len++;
++        if (argv0_len < cmd_len) argv0_len++;
++    }
++    else
++    {
++        while (argv0_len < cmd_len && cmd->Buffer[argv0_len] != (WCHAR)' ' && cmd->Buffer[argv0_len] != (WCHAR)'\t')
++            argv0_len++;
++    }
++    if (argv0_len == 0 || argv0_len + 1 + extra_len + 1 > ARRAYSIZE(g_hoyo_patched_cmd_w)) return;
++
++    if (!peb->LdrData) return;
++    exe_base = peb->ImageBaseAddress;
++    head = &peb->LdrData->InLoadOrderModuleList;
++    for (curr = head->Flink; curr && curr != head && guard < 2048; curr = curr->Flink, guard++)
++    {
++        LDR_DATA_TABLE_ENTRY *entry = CONTAINING_RECORD(curr, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
++        size_t nlen = entry->BaseDllName.Length / sizeof(WCHAR);
++        if (!entry->BaseDllName.Buffer || !entry->DllBase) continue;
++        if (hoyo_wcs_equals_ci(entry->BaseDllName.Buffer, nlen, "kernel32.dll"))
++        {
++            k32_base = entry->DllBase;
++        }
++        else if (hoyo_wcs_equals_ci(entry->BaseDllName.Buffer, nlen, "zf_cef.dll") ||
++                 hoyo_wcs_equals_ci(entry->BaseDllName.Buffer, nlen, "libcef.dll"))
++        {
++            g_hoyo_cef_base = (uintptr_t)entry->DllBase;
++            g_hoyo_cef_end = g_hoyo_cef_base + (uintptr_t)entry->SizeOfImage;
++        }
++    }
++
++    if (!k32_base || !exe_base || !g_hoyo_cef_base || g_hoyo_cef_end <= g_hoyo_cef_base) return;
++
++    slot_w = hoyo_find_iat_slot(k32_base, "GetCommandLineW");
++    slot_cef_init = hoyo_find_iat_slot(exe_base, "cef_initialize");
++    if (!slot_w || !*slot_w || !slot_cef_init || !*slot_cef_init) return;
++
++    for (i = 0; i < argv0_len; i++) g_hoyo_patched_cmd_w[i] = cmd->Buffer[i];
++    g_hoyo_patched_cmd_w[argv0_len] = (WCHAR)' ';
++    for (i = 0; i < extra_len; i++) g_hoyo_patched_cmd_w[argv0_len + 1 + i] = (WCHAR)(unsigned char)extra[i];
++    g_hoyo_patched_cmd_w[argv0_len + 1 + extra_len] = 0;
++
++    patched_w = hoyo_patch_iat_slot(slot_w, (void *)hoyo_GetCommandLineW_hook, (void **)&g_hoyo_orig_GetCommandLineW);
++    patched_init = hoyo_patch_iat_slot(slot_cef_init, (void *)hoyo_cef_initialize_hook, (void **)&g_hoyo_orig_cef_initialize);
++
++    if (dbg && dbg[0] == '1')
++    {
++        fprintf(stderr, "[hoyo-cef] installed=%d pid=%d cef=[%p,%p) extra='%s'\n",
++                (patched_w && patched_init), (int)getpid(),
++                (void *)g_hoyo_cef_base, (void *)g_hoyo_cef_end, extra);
++        fflush(stderr);
++    }
++}

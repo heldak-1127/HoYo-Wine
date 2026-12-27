@@ -1,0 +1,217 @@
+diff -ruN winemac.drv.orig/cocoa_window.m wine-11.23/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m	2026-12-24 21:20:09
++++ b/dlls/winemac.drv/cocoa_window.m	2026-12-24 21:20:09
+@@ -232,7 +232,26 @@
+ @interface WineBaseView : NSView
+ @end
+ 
++@interface WineDXMTMetalLayer : CAMetalLayer
++{
++@public
++    void (*before_drawable)(void *);
++    void *present_context;
++}
++@end
+ 
++@implementation WineDXMTMetalLayer
++- (id<CAMetalDrawable>)nextDrawable
++{
++    if (before_drawable)
++    {
++        before_drawable(present_context);
++    }
++    return [super nextDrawable];
++}
++@end
++
++
+ @interface WineMetalView : WineBaseView
+ {
+     id<MTLDevice> _device;
+@@ -844,7 +863,7 @@
+ 
+     - (CALayer*) makeBackingLayer
+     {
+-        CAMetalLayer *layer = [CAMetalLayer layer];
++        CAMetalLayer *layer = [WineDXMTMetalLayer layer];
+         layer.device = _device;
+         layer.framebufferOnly = YES;
+         layer.magnificationFilter = kCAFilterNearest;
+@@ -3604,6 +3623,15 @@
+     OnMainThread(^{
+         [view removeFromSuperview];
+         [view release];
++    });
++}
++
++void macdrv_metal_view_set_present_callback(WineMetalView *view, void (*callback)(void *), void *context)
++{
++    OnMainThread(^{
++        WineDXMTMetalLayer *layer = (WineDXMTMetalLayer *)view.layer;
++        layer->before_drawable = callback;
++        layer->present_context = context;
+     });
+ }
+ 
+diff -ruN winemac.drv.orig/macdrv.h wine-11.23/dlls/winemac.drv/macdrv.h
+--- a/dlls/winemac.drv/macdrv.h	2026-12-24 21:20:09
++++ b/dlls/winemac.drv/macdrv.h	2026-12-24 21:23:08
+@@ -250,6 +250,10 @@
+     struct client_surface   client;
+     WineContentView        *cocoa_view;
+     WineMetalSwapChain_id   metal_swapchain;
++    RECT                    applied_monitor_rect;
++    WineWindow             *applied_window;
++    WineContentView        *applied_parent;
++    bool                    geometry_applied;
+ };
+ 
+ extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
+diff -ruN winemac.drv.orig/macdrv_cocoa.h wine-11.23/dlls/winemac.drv/macdrv_cocoa.h
+--- a/dlls/winemac.drv/macdrv_cocoa.h	2026-12-24 21:20:09
++++ b/dlls/winemac.drv/macdrv_cocoa.h	2026-12-24 21:20:09
+@@ -493,6 +493,7 @@
+ extern WineMetalView *macdrv_view_create_metal_view(WineContentView *view, MTLDevice_id device);
+ extern CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view);
+ extern void macdrv_view_release_metal_view(WineMetalView *view);
++extern void macdrv_metal_view_set_present_callback(WineMetalView *view, void (*callback)(void *), void *context);
+ extern WineMetalSwapChain_id macdrv_create_view_swapchain(WineContentView *view);
+ extern WineMetalSwapChain_id macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds);
+ extern CAMetalLayer *macdrv_swapchain_get_layer(WineMetalSwapChain_id swapchain);
+diff -ruN winemac.drv.orig/macdrv_main.c wine-11.23/dlls/winemac.drv/macdrv_main.c
+--- a/dlls/winemac.drv/macdrv_main.c	2026-12-24 21:20:09
++++ b/dlls/winemac.drv/macdrv_main.c	2026-12-24 21:20:09
+@@ -60,6 +60,103 @@
+ 
+ CFDictionaryRef localized_strings;
+ 
++/* DXMT v0.80 consumes the Wine 10 macdrv_win_data prefix via exported
++ * macdrv_functions. Wine 11 moved Cocoa views into client surfaces, so we
++ * expose a dedicated ABI bridge backed by macdrv_CreateClientSurface. */
++struct dxmt_win_data
++{
++    HWND hwnd;
++    WineWindow *cocoa_window;
++    WineContentView *cocoa_view;
++    WineContentView *client_cocoa_view;
++    struct client_surface *surface;
++};
++
++struct dxmt_metal_view
++{
++    WineMetalView *view;
++    struct client_surface *surface;
++};
++
++static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
++{
++    struct dxmt_win_data *bridge = calloc(1, sizeof(*bridge));
++    struct macdrv_win_data *data;
++    if (!bridge) abort();
++    data = get_win_data(hwnd);
++    if (data)
++    {
++        bridge->hwnd = data->hwnd;
++        bridge->cocoa_window = data->cocoa_window;
++        release_win_data(data);
++        bridge->surface = macdrv_CreateClientSurface(hwnd, 0, FALSE);
++        /* Private token consumed by dxmt_create_metal_view below. */
++        bridge->client_cocoa_view = (WineContentView *)bridge;
++    }
++    return bridge;
++}
++
++static void dxmt_release_win_data(struct dxmt_win_data *bridge)
++{
++    if (bridge->surface) client_surface_release(bridge->surface);
++    free(bridge);
++}
++
++static void dxmt_before_drawable(void *context)
++{
++    client_surface_present(context);
++}
++
++static WineMetalView *dxmt_create_metal_view(WineContentView *view, MTLDevice_id device)
++{
++    struct dxmt_win_data *bridge = (struct dxmt_win_data *)view;
++    struct dxmt_metal_view *metal;
++    if (!bridge || !bridge->surface || !device) return NULL;
++    if (!(metal = calloc(1, sizeof(*metal)))) return NULL;
++    metal->view = macdrv_view_create_metal_view(impl_from_client_surface(bridge->surface)->cocoa_view, device);
++    if (!metal->view) { free(metal); return NULL; }
++    metal->surface = bridge->surface;
++    bridge->surface = NULL;
++    macdrv_metal_view_set_present_callback(metal->view, dxmt_before_drawable, metal->surface);
++    client_surface_present(metal->surface);
++    return (WineMetalView *)metal;
++}
++
++static CAMetalLayer *dxmt_get_metal_layer(WineMetalView *view)
++{
++    struct dxmt_metal_view *metal = (struct dxmt_metal_view *)view;
++    return macdrv_view_get_metal_layer(metal->view);
++}
++
++static void dxmt_release_metal_view(WineMetalView *view)
++{
++    struct dxmt_metal_view *metal = (struct dxmt_metal_view *)view;
++    macdrv_metal_view_set_present_callback(metal->view, NULL, NULL);
++    macdrv_view_release_metal_view(metal->view);
++    client_surface_release(metal->surface);
++    free(metal);
++}
++
++/* Layout matches DXMT v0.80 winemetal_unix.c macdrv_functions table. */
++__attribute__((visibility("default"))) const struct
++{
++    void *init_display_devices;
++    struct dxmt_win_data *(*get_data)(HWND);
++    void (*release_data)(struct dxmt_win_data *);
++    void *get_cocoa_window;
++    void *create_device;
++    void *release_device;
++    WineMetalView *(*create_view)(WineContentView *, MTLDevice_id);
++    CAMetalLayer *(*get_layer)(WineMetalView *);
++    void (*release_view)(WineMetalView *);
++    void *main_thread;
++} macdrv_functions =
++{
++    NULL, dxmt_get_win_data, dxmt_release_win_data, NULL, NULL, NULL,
++    dxmt_create_metal_view, dxmt_get_metal_layer,
++    dxmt_release_metal_view, NULL
++};
++
+ 
+ /**************************************************************************
+  *              debugstr_cf
+diff -ruN winemac.drv.orig/window.c wine-11.23/dlls/winemac.drv/window.c
+--- a/dlls/winemac.drv/window.c	2026-12-24 21:20:09
++++ b/dlls/winemac.drv/window.c	2026-12-24 21:23:08
+@@ -1115,12 +1115,25 @@
+     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+     HWND hwnd = client->hwnd, toplevel = client->toplevel;
+     struct macdrv_win_data *data;
++    WineContentView *parent;
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
+     if (!(data = get_win_data(toplevel))) return;
++    parent = toplevel == hwnd ? NULL : data->client_view;
++    if (surface->geometry_applied && surface->applied_window == data->cocoa_window &&
++        surface->applied_parent == parent &&
++        EqualRect(&surface->applied_monitor_rect, &client->monitor_rect))
++    {
++        release_win_data(data);
++        return;
++    }
+     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
+-    macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
++    macdrv_set_view_superview(surface->cocoa_view, parent, data->cocoa_window, NULL, NULL);
++    surface->applied_monitor_rect = client->monitor_rect;
++    surface->applied_window = data->cocoa_window;
++    surface->applied_parent = parent;
++    surface->geometry_applied = true;
+     release_win_data(data);
+ }
+ 

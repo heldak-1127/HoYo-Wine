@@ -1,0 +1,13 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]
+"Microsoft YaHei"="PingFang SC"
+"Microsoft YaHei UI"="PingFang SC"
+"Microsoft JhengHei"="PingFang TC"
+"Microsoft JhengHei UI"="PingFang TC"
+"SimHei"="Heiti SC"
+"SimSun"="Songti SC"
+"NSimSun"="Songti SC"
+"FangSong"="STFangsong"
+"KaiTi"="Kaiti SC"
+"Segoe UI"="Tahoma"

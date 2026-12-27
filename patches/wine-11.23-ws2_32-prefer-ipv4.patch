@@ -1,0 +1,78 @@
+--- a/dlls/ws2_32/unixlib.c	2026-12-24 21:48:20
++++ b/dlls/ws2_32/unixlib.c	2026-12-24 21:48:55
+@@ -703,7 +703,8 @@
+     struct addrinfo *unix_info, *src;
+     struct WS_addrinfo *dst, *prev = NULL;
+     unsigned int needed_size = 0;
+-    int ret;
++    const char *prefer_v4_env, *first_canonname;
++    int ret, skip_ipv6 = 0, count_idx = 0, emit_idx = 0;
+ 
+     /* servname tweak required by OSX and BSD kernels */
+     if (service && !service[0]) service = "0";
+@@ -753,13 +754,34 @@
+     ret = getaddrinfo( params->node, service, hints ? &unix_hints : NULL, &unix_info );
+     if (ret)
+         return addrinfo_err_from_unix( ret );
++
++    /* When WINE_PREFER_IPV4=1 and the caller requested AF_UNSPEC, prefer IPv4
++     * whenever at least one IPv4 endpoint is available (falling back to IPv6
++     * automatically on IPv6-only hosts/networks). */
++    prefer_v4_env = getenv( "WINE_PREFER_IPV4" );
++    first_canonname = unix_info ? unix_info->ai_canonname : NULL;
++    if (prefer_v4_env && prefer_v4_env[0] == '1' && (!hints || !hints->ai_family))
++    {
++        for (src = unix_info; src != NULL; src = src->ai_next)
++        {
++            if (src->ai_family == AF_INET)
++            {
++                skip_ipv6 = 1;
++                break;
++            }
++        }
++    }
+ 
+     for (src = unix_info; src != NULL; src = src->ai_next)
+     {
++        const char *canon;
++        if (skip_ipv6 && src->ai_family == AF_INET6) continue;
+         needed_size += sizeof(struct WS_addrinfo);
+-        if (src->ai_canonname)
+-            needed_size += strlen( src->ai_canonname ) + 1;
++        canon = src->ai_canonname ? src->ai_canonname : (count_idx == 0 ? first_canonname : NULL);
++        if (canon)
++            needed_size += strlen( canon ) + 1;
+         needed_size += sockaddr_from_unix( (const union unix_sockaddr *)src->ai_addr, NULL, 0 );
++        count_idx++;
+     }
+ 
+     if (*params->size < needed_size)
+@@ -776,7 +798,10 @@
+     for (src = unix_info; src != NULL; src = src->ai_next)
+     {
+         void *next = dst + 1;
++        const char *canon;
+ 
++        if (skip_ipv6 && src->ai_family == AF_INET6) continue;
++
+         dst->ai_flags = addrinfo_flags_from_unix( src->ai_flags );
+         dst->ai_family = family_from_unix( src->ai_family );
+         if (hints)
+@@ -789,12 +814,14 @@
+             dst->ai_socktype = socktype_from_unix( src->ai_socktype );
+             dst->ai_protocol = protocol_from_unix( src->ai_protocol );
+         }
+-        if (src->ai_canonname)
++        canon = src->ai_canonname ? src->ai_canonname : (emit_idx == 0 ? first_canonname : NULL);
++        emit_idx++;
++        if (canon)
+         {
+-            size_t len = strlen( src->ai_canonname ) + 1;
++            size_t len = strlen( canon ) + 1;
+ 
+             dst->ai_canonname = next;
+-            memcpy( dst->ai_canonname, src->ai_canonname, len );
++            memcpy( dst->ai_canonname, canon, len );
+             next = dst->ai_canonname + len;
+         }
+ 
